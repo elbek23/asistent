@@ -3,6 +3,8 @@ const express = require('express');
 const http = require('http');
 const socketIo = require('socket.io');
 const cors = require('cors');
+const helmet = require('helmet');
+const rateLimit = require('express-rate-limit');
 const path = require('path');
 
 // Import services
@@ -20,18 +22,69 @@ const ChatController = require('./src/controllers/ChatController');
 // Initialize Express app
 const app = express();
 const server = http.createServer(app);
+
+const allowedOrigins = process.env.ALLOWED_ORIGINS
+    ? process.env.ALLOWED_ORIGINS.split(',')
+    : ['http://localhost:3000'];
+
 const io = socketIo(server, {
     cors: {
-        origin: "*",
+        origin: allowedOrigins,
         methods: ["GET", "POST"]
     }
 });
 
-// Middleware
-app.use(cors());
-app.use(express.json());
+// Security middleware
+app.use(helmet());
+app.use(cors({ origin: allowedOrigins }));
+
+// Rate limiting
+const apiLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000, // 15 minutes
+    max: 100,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'So\u2019rovlar soni oshib ketdi. Iltimos, keyinroq qayta urinib ko\u2019ring.' }
+});
+const chatLimiter = rateLimit({
+    windowMs: 1 * 60 * 1000, // 1 minute
+    max: 20,
+    standardHeaders: true,
+    legacyHeaders: false,
+    message: { error: 'Chat so\u2019rovlari soni oshib ketdi. Iltimos, biroz kuting.' }
+});
+
+app.use('/api/', apiLimiter);
+app.use('/api/chat', chatLimiter);
+
+// Body parsing
+app.use(express.json({ limit: '1mb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use(express.static(path.join(__dirname, 'public')));
+
+// Simple API key auth middleware (skip for health check and static files)
+function apiKeyAuth(req, res, next) {
+    const apiKey = process.env.API_KEY;
+    if (!apiKey) return next(); // no key configured = auth disabled
+    const provided = req.headers['x-api-key'] || req.query.api_key;
+    if (provided === apiKey) return next();
+    return res.status(401).json({ error: 'Ruxsat berilmadi. API kalit talab qilinadi.' });
+}
+
+// Input validation helpers
+function validateId(req, res, next) {
+    const id = req.params.id;
+    if (id && !/^[a-zA-Z0-9_-]+$/.test(id)) {
+        return res.status(400).json({ error: 'Noto\u2019g\u2019ri ID formati.' });
+    }
+    next();
+}
+function validateSearchQuery(req, res, next) {
+    if (req.query.q && req.query.q.length > 200) {
+        return res.status(400).json({ error: 'Qidiruv so\u2019rovi juda uzun.' });
+    }
+    next();
+}
 
 // Initialize services
 const dbService = new DatabaseService(process.env.DB_PATH || './data/assistant.db');
@@ -69,59 +122,49 @@ reminderService.setReminderHandler(async (reminder) => {
     });
 });
 
-// API Routes
-app.use('/api/tasks', (req, res, next) => {
-    req.taskController = taskController;
-    next();
-});
-
-app.use('/api/reminders', (req, res, next) => {
-    req.reminderController = reminderController;
-    next();
-});
-
-app.use('/api/chat', (req, res, next) => {
-    req.chatController = chatController;
-    next();
-});
+// Apply auth to all /api routes except health
+app.use('/api/tasks', apiKeyAuth);
+app.use('/api/reminders', apiKeyAuth);
+app.use('/api/chat', apiKeyAuth);
+app.use('/api/statistics', apiKeyAuth);
 
 // Task routes
 app.post('/api/tasks', (req, res) => taskController.createTask(req, res));
 app.get('/api/tasks', (req, res) => taskController.getAllTasks(req, res));
-app.get('/api/tasks/:id', (req, res) => taskController.getTask(req, res));
-app.put('/api/tasks/:id', (req, res) => taskController.updateTask(req, res));
-app.put('/api/tasks/:id/complete', (req, res) => taskController.completeTask(req, res));
-app.put('/api/tasks/:id/uncomplete', (req, res) => taskController.uncompleteTask(req, res));
-app.delete('/api/tasks/:id', (req, res) => taskController.deleteTask(req, res));
+app.get('/api/tasks/:id', validateId, (req, res) => taskController.getTask(req, res));
+app.put('/api/tasks/:id', validateId, (req, res) => taskController.updateTask(req, res));
+app.put('/api/tasks/:id/complete', validateId, (req, res) => taskController.completeTask(req, res));
+app.put('/api/tasks/:id/uncomplete', validateId, (req, res) => taskController.uncompleteTask(req, res));
+app.delete('/api/tasks/:id', validateId, (req, res) => taskController.deleteTask(req, res));
 app.get('/api/tasks/status/:completed', (req, res) => taskController.getTasksByStatus(req, res));
 app.get('/api/tasks/priority/:priority', (req, res) => taskController.getTasksByPriority(req, res));
 app.get('/api/tasks/overdue', (req, res) => taskController.getOverdueTasks(req, res));
 app.get('/api/tasks/due-today', (req, res) => taskController.getTasksDueToday(req, res));
 app.get('/api/tasks/due-week', (req, res) => taskController.getTasksDueThisWeek(req, res));
-app.get('/api/tasks/search', (req, res) => taskController.searchTasks(req, res));
+app.get('/api/tasks/search', validateSearchQuery, (req, res) => taskController.searchTasks(req, res));
 app.get('/api/tasks/statistics', (req, res) => taskController.getTaskStatistics(req, res));
 
 // Reminder routes
 app.post('/api/reminders', (req, res) => reminderController.createReminder(req, res));
 app.get('/api/reminders', (req, res) => reminderController.getAllReminders(req, res));
 app.get('/api/reminders/active', (req, res) => reminderController.getActiveReminders(req, res));
-app.get('/api/reminders/:id', (req, res) => reminderController.getReminder(req, res));
-app.put('/api/reminders/:id', (req, res) => reminderController.updateReminder(req, res));
-app.put('/api/reminders/:id/deactivate', (req, res) => reminderController.deactivateReminder(req, res));
-app.put('/api/reminders/:id/activate', (req, res) => reminderController.activateReminder(req, res));
-app.delete('/api/reminders/:id', (req, res) => reminderController.deleteReminder(req, res));
+app.get('/api/reminders/:id', validateId, (req, res) => reminderController.getReminder(req, res));
+app.put('/api/reminders/:id', validateId, (req, res) => reminderController.updateReminder(req, res));
+app.put('/api/reminders/:id/deactivate', validateId, (req, res) => reminderController.deactivateReminder(req, res));
+app.put('/api/reminders/:id/activate', validateId, (req, res) => reminderController.activateReminder(req, res));
+app.delete('/api/reminders/:id', validateId, (req, res) => reminderController.deleteReminder(req, res));
 app.get('/api/reminders/due', (req, res) => reminderController.getDueReminders(req, res));
-app.put('/api/reminders/:id/notified', (req, res) => reminderController.markReminderNotified(req, res));
+app.put('/api/reminders/:id/notified', validateId, (req, res) => reminderController.markReminderNotified(req, res));
 app.get('/api/reminders/date/:date', (req, res) => reminderController.getRemindersByDate(req, res));
 app.get('/api/reminders/week', (req, res) => reminderController.getRemindersThisWeek(req, res));
 app.get('/api/reminders/type/:repeatType', (req, res) => reminderController.getRemindersByType(req, res));
-app.get('/api/reminders/search', (req, res) => reminderController.searchReminders(req, res));
+app.get('/api/reminders/search', validateSearchQuery, (req, res) => reminderController.searchReminders(req, res));
 app.get('/api/reminders/statistics', (req, res) => reminderController.getReminderStatistics(req, res));
 
 // Chat routes
 app.post('/api/chat', (req, res) => chatController.sendMessage(req, res));
 app.get('/api/chat/messages', (req, res) => chatController.getMessages(req, res));
-app.get('/api/chat/search', (req, res) => chatController.searchMessages(req, res));
+app.get('/api/chat/search', validateSearchQuery, (req, res) => chatController.searchMessages(req, res));
 app.get('/api/chat/date-range', (req, res) => chatController.getMessagesByDateRange(req, res));
 app.delete('/api/chat/clear', (req, res) => chatController.clearOldMessages(req, res));
 app.get('/api/chat/statistics', (req, res) => chatController.getChatStatistics(req, res));
@@ -180,7 +223,7 @@ io.on('connection', (socket) => {
             });
         } catch (error) {
             console.error('Socket xabar xatosi:', error);
-            socket.emit('error', { message: error.message });
+            socket.emit('error', { message: 'Xabarni qayta ishlashda xatolik.' });
         }
     });
 
@@ -196,7 +239,7 @@ io.on('connection', (socket) => {
             });
         } catch (error) {
             console.error('Socket vazifa yangilash xatosi:', error);
-            socket.emit('error', { message: error.message });
+            socket.emit('error', { message: 'Vazifani yangilashda xatolik.' });
         }
     });
 
@@ -212,7 +255,7 @@ io.on('connection', (socket) => {
             });
         } catch (error) {
             console.error('Socket eslatma yangilash xatosi:', error);
-            socket.emit('error', { message: error.message });
+            socket.emit('error', { message: 'Eslatmani yangilashda xatolik.' });
         }
     });
 
@@ -225,18 +268,16 @@ io.on('connection', (socket) => {
 // Error handling middleware
 app.use((error, req, res, next) => {
     console.error('Server xatosi:', error);
-    res.status(500).json({
-        error: 'Serverda xatolik yuz berdi',
-        message: error.message
-    });
+    const response = { error: 'Serverda xatolik yuz berdi' };
+    if (process.env.NODE_ENV === 'development') {
+        response.message = error.message;
+    }
+    res.status(500).json(response);
 });
 
 // 404 handler
 app.use((req, res) => {
-    res.status(404).json({
-        error: 'Sahifa topilmadi',
-        message: `${req.method} ${req.path} yo\'nalishi topilmadi`
-    });
+    res.status(404).json({ error: 'Sahifa topilmadi' });
 });
 
 // Start server
