@@ -47,26 +47,34 @@ const chatController = new ChatController(chatService, aiService, taskService, r
 
 // Set up reminder handler
 reminderService.setReminderHandler(async (reminder) => {
-    // Send notification to all connected clients
-    io.emit('reminder', {
-        id: reminder.id,
-        title: reminder.title,
-        message: reminder.message,
-        dateTime: reminder.dateTime
-    });
+    try {
+        // Send notification to all connected clients
+        io.emit('reminder', {
+            id: reminder.id,
+            title: reminder.title,
+            message: reminder.message,
+            dateTime: reminder.dateTime
+        });
 
-    // Add system message
-    await chatService.addSystemMessage(
-        `Eslatma: ${reminder.title} - ${reminder.message}`,
-        { reminderId: reminder.id, type: 'reminder_triggered' }
-    );
+        // Add system message
+        try {
+            await chatService.addSystemMessage(
+                `Eslatma: ${reminder.title} - ${reminder.message}`,
+                { reminderId: reminder.id, type: 'reminder_triggered' }
+            );
+        } catch (dbError) {
+            console.error('Eslatma tizim xabarini saqlashda xatolik:', dbError);
+        }
 
-    // Broadcast to chat
-    io.emit('message', {
-        type: 'system',
-        content: `⏰ Eslatma: ${reminder.title} - ${reminder.message}`,
-        timestamp: new Date().toISOString()
-    });
+        // Broadcast to chat regardless of DB save result
+        io.emit('message', {
+            type: 'system',
+            content: `⏰ Eslatma: ${reminder.title} - ${reminder.message}`,
+            timestamp: new Date().toISOString()
+        });
+    } catch (error) {
+        console.error('Eslatma ishlov berishda xatolik:', error);
+    }
 });
 
 // API Routes
@@ -172,15 +180,20 @@ io.on('connection', (socket) => {
     // Handle chat messages
     socket.on('message', async (data) => {
         try {
-            const response = await chatController.sendMessage({
+            await chatController.sendMessage({
                 body: data
             }, {
                 json: (result) => socket.emit('response', result),
-                status: (code) => socket.emit('error', { code })
+                status: function(code) {
+                    this._statusCode = code;
+                    return {
+                        json: (body) => socket.emit('error', { code, ...body })
+                    };
+                }
             });
         } catch (error) {
             console.error('Socket xabar xatosi:', error);
-            socket.emit('error', { message: error.message });
+            socket.emit('error', { message: error.message || 'Ichki server xatosi' });
         }
     });
 
@@ -192,11 +205,16 @@ io.on('connection', (socket) => {
                 body: data.updates
             }, {
                 json: (result) => socket.emit('task:updated', result),
-                status: (code) => socket.emit('error', { code })
+                status: function(code) {
+                    this._statusCode = code;
+                    return {
+                        json: (body) => socket.emit('error', { code, ...body })
+                    };
+                }
             });
         } catch (error) {
             console.error('Socket vazifa yangilash xatosi:', error);
-            socket.emit('error', { message: error.message });
+            socket.emit('error', { message: error.message || 'Vazifani yangilashda xatolik' });
         }
     });
 
@@ -208,26 +226,22 @@ io.on('connection', (socket) => {
                 body: data.updates
             }, {
                 json: (result) => socket.emit('reminder:updated', result),
-                status: (code) => socket.emit('error', { code })
+                status: function(code) {
+                    this._statusCode = code;
+                    return {
+                        json: (body) => socket.emit('error', { code, ...body })
+                    };
+                }
             });
         } catch (error) {
             console.error('Socket eslatma yangilash xatosi:', error);
-            socket.emit('error', { message: error.message });
+            socket.emit('error', { message: error.message || 'Eslatmani yangilashda xatolik' });
         }
     });
 
     // Handle disconnection
     socket.on('disconnect', () => {
         console.log('Foydalanuvchi uzildi:', socket.id);
-    });
-});
-
-// Error handling middleware
-app.use((error, req, res, next) => {
-    console.error('Server xatosi:', error);
-    res.status(500).json({
-        error: 'Serverda xatolik yuz berdi',
-        message: error.message
     });
 });
 
@@ -239,6 +253,16 @@ app.use((req, res) => {
     });
 });
 
+// Error handling middleware (must be last — 4-arg signature)
+app.use((error, req, res, next) => {
+    console.error('Server xatosi:', error);
+    const statusCode = error.statusCode || 500;
+    res.status(statusCode).json({
+        error: statusCode === 500 ? 'Serverda xatolik yuz berdi' : error.message,
+        message: process.env.NODE_ENV === 'production' ? undefined : error.message
+    });
+});
+
 // Start server
 const PORT = process.env.PORT || 3000;
 server.listen(PORT, () => {
@@ -247,35 +271,57 @@ server.listen(PORT, () => {
     console.log(`🔌 Socket.io ulanishi tayyor`);
 });
 
-// Graceful shutdown
-process.on('SIGINT', () => {
-    console.log('\n🛑 Server to\'xtatilmoqda...');
-    
-    // Stop reminder checker
-    reminderService.stopReminderChecker();
-    
-    // Close database connection
-    dbService.close();
-    
-    // Close server
-    server.close(() => {
-        console.log('✅ Server muvaffaqiyatli to\'xtatildi');
-        process.exit(0);
-    });
+server.on('error', (error) => {
+    if (error.code === 'EADDRINUSE') {
+        console.error(`❌ ${PORT} port allaqachon band. Boshqa portni tanlang.`);
+    } else {
+        console.error('❌ Server xatosi:', error);
+    }
+    process.exit(1);
 });
 
-process.on('SIGTERM', () => {
-    console.log('\n🛑 Server to\'xtatilmoqda...');
-    
-    // Stop reminder checker
-    reminderService.stopReminderChecker();
-    
-    // Close database connection
-    dbService.close();
-    
-    // Close server
-    server.close(() => {
+// Graceful shutdown
+function gracefulShutdown(signal) {
+    console.log(`\n🛑 Server to'xtatilmoqda (${signal})...`);
+
+    // Force exit if shutdown takes too long
+    const forceExitTimeout = setTimeout(() => {
+        console.error('⚠️ Graceful shutdown vaqti tugadi, majburiy to\'xtatish...');
+        process.exit(1);
+    }, 10000);
+    forceExitTimeout.unref();
+
+    try {
+        reminderService.stopReminderChecker();
+    } catch (error) {
+        console.error('Eslatmalar tekshiruvchisini to\'xtatishda xatolik:', error);
+    }
+
+    try {
+        dbService.close();
+    } catch (error) {
+        console.error('Ma\'lumotlar bazasini yopishda xatolik:', error);
+    }
+
+    server.close((error) => {
+        if (error) {
+            console.error('Serverni yopishda xatolik:', error);
+            process.exit(1);
+        }
         console.log('✅ Server muvaffaqiyatli to\'xtatildi');
         process.exit(0);
     });
+}
+
+process.on('SIGINT', () => gracefulShutdown('SIGINT'));
+process.on('SIGTERM', () => gracefulShutdown('SIGTERM'));
+
+// Global error handlers
+process.on('unhandledRejection', (reason, promise) => {
+    console.error('Kutilmagan promise rad etildi:', reason);
+});
+
+process.on('uncaughtException', (error) => {
+    console.error('Kutilmagan xatolik:', error);
+    gracefulShutdown('uncaughtException');
 });
